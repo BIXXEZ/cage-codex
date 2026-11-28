@@ -1,0 +1,34 @@
+# Rust / Cargo build outputs
+/target/
+/target_verify/
+**/*.rs.bk
+*.pdb
+
+# Frontend dependencies & generated build output
+/frontend/node_modules/
+/frontend/dist/
+npm-debug.log*
+
+# Runtime databases, encrypted vaults, profiles, logs & secrets
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.dpapi
+*.key
+*.pem
+*.pfx
+*.log
+.env
+.env.*
+/cage-codex-data/
+/profiles/
+auth.json
+nodes*.json
+
+# OS / IDE / Installer temp artifacts
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+/dist-releases/
