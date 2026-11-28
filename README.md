@@ -1,56 +1,200 @@
 # CAGE CODEX
 
-Standalone desktop orchestrator and local AI API Gateway for isolated Chromium browser profiles, per-profile proxy forwarders, network diagnostics, Codex OAuth/API key authorization, and multi-account quota routing.
+**Держи каждый Codex-аккаунт в своей изолированной «клетке» и вызывай все модели через единый локальный API-шлюз.**
 
-Zero external runtime dependencies: bundled SQLite (`rusqlite`), Windows DPAPI + AES-256-GCM Vault, in-process HTTP/CONNECT & SOCKS5h forwarders, embedded React UI, and built-in GitHub Releases patch updater.
+> Windows-десктоп оркестратор + встроенный OpenAI/Codex-совместимый шлюз (`127.0.0.1:17420/v1`) с изолированными браузерами Chromium, персональными прокси-нодами, проверкой утечек WebRTC/DNS и авто-переключением аккаунтов по квоте.
 
-## Installation (Windows)
+![CAGE CODEX Dashboard](docs/screenshots/dashboard.png)
 
-1. Download the latest `CAGE CODEX_*_x64-setup.exe` installer from [GitHub Releases](https://github.com/BIXXEZ/cage-codex/releases).
-2. Run the setup wizard (supports Russian and English, per-user install without requiring UAC admin rights).
-3. Future patches can be checked, verified (`SHA-256`), downloaded, and installed directly inside **Settings -> GitHub Releases & Auto-Updater**.
+---
 
-## Subsystems
+## Зачем нужен CAGE CODEX (и какую проблему он решает)
 
-1. **Profile Manager** (`src/profile_manager.rs`): isolated `--user-data-dir` per cage (`%LOCALAPPDATA%\CAGE CODEX\data\profiles` or `J:\cage-codex\profiles` when `J:\` is present), real Chromium engine (`chrome.exe` / `msedge.exe`), capped disk/media caches, and safe cache hygiene (`<= 2 GB` budget across 10 profiles).
-2. **Network Diagnostics** (`src/diagnostics.rs`, `GET /diag/{cage_id}`): live CDP checks for Exit IP match, WebRTC ICE leaks (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`), DNS routing, timezone/language parity, and latency.
-3. **Session Manager** (`src/session_manager.rs`): opens isolated login tabs inside the cage browser, tracks session states (`UNKNOWN`, `LOGIN_REQUIRED`, `ACTIVE`, `ACTION_REQUIRED`, `EXPIRED`), timers, and live events.
-4. **Codex Authorization** (`src/codex_auth.rs`, `src/vault.rs`): OAuth PKCE onboarding (both inside a caged Chromium and direct browser mode), official API key support, single-flight token refresh, and DPAPI + AES-256-GCM encrypted token vault.
-5. **CAGE API Gateway** (`src/gateway.rs`): loopback `127.0.0.1:17420/v1/{models,responses,chat/completions}` with SSE pass-through/translation, Bearer ACL, per-cage proxy pinning, retries, and token/cost telemetry.
-6. **Resource Scheduler** (`src/scheduler.rs`): FSM (`READY`, `ACTIVE`, `RATE_LIMITED`, `COOLDOWN`, `AUTH_REQUIRED`, `OFFLINE`, `ERROR`), session affinity, bounded queue, and header/API quota tracking.
-7. **Node Manager** (`src/node_manager.rs`, `src/proxy_fwd.rs`): built-in HTTP/CONNECT + SOCKS5h forwarders with fail-closed isolation and health probing.
-8. **Desktop Shell & GitHub Updater** (`src-tauri/src/main.rs`, `src/updater.rs`, `src/control_api.rs`): Tauri 2 desktop wrapper with single-instance focus recovery, embedded React frontend (`build.rs`), and GitHub Releases patch downloader/installer.
+При активной работе с Codex / OpenAI на одном компьютере через обычный **Cockpit** или одиночную CLI-сессию быстро упираешься в 3 проблемы:
 
-## Build from Source
+1. **Быстро кончается квота** — лимиты `5h` и `Weekly` на одном аккаунте сгорают за пару длинных сессий или при работе нескольких агентов/задач.
+2. **Риск блокировки / флагов аккаунта** — авторизация и переключение нескольких аккаунтов с одного браузера, общего fingerprint и одного IP повышает риск проверок и ограничений.
+3. **Проблемный логин новых аккаунтов по ГЕО** — для спокойного входа и стабильной работы нужен чистый профиль под конкретную страну (совпадающий Exit IP, часовой пояс, язык браузера и отдельные куки/`device_id`).
 
-Prerequisites: Rust stable toolchain, Node.js 20+, and (for Windows installer packaging) NSIS + `@tauri-apps/cli`.
+**Решение CAGE CODEX:** каждый аккаунт живёт в отдельной **«клетке» (`Cage`)**:
+- Свой изолированный Chromium (`--user-data-dir`, куки, `localStorage`, отдельный `CODEX_HOME` и `device_id`).
+- Своя выделенная прокси-нода (`HTTP/CONNECT` или `SOCKS5h`) через встроенный локальный форвардер с **strict fail-closed** (никакого прямого фоллбэка при падении прокси и блокировка не-проксированного WebRTC UDP).
+- Автоматическая диагностика при запуске: совпадение `Exit IP`, отсутствие утечек WebRTC/DNS, соответствие timezone и locale выбранной стране.
+- Единый локальный API-шлюз `http://127.0.0.1:17420/v1`: ротация по остатку квоты, session affinity, cooldown при `429`, единый Bearer-ключ для `codex` CLI и любых SDK.
+
+---
+
+## Установка и автообновление (Windows)
+
+1. Скачай актуальный установщик **`CAGE-CODEX_*_x64-setup.exe`** со страницы [GitHub Releases](https://github.com/BIXXEZ/cage-codex/releases).
+2. Запусти мастер установки (поддерживаются **Русский** и **English**, установка выполняется в профиль пользователя без прав администратора UAC).
+3. Внутри программы в разделе **«Настройки → Обновления и патчи с GitHub»** уже встроен авто-апдейтер: он проверяет новые релизы на `BIXXEZ/cage-codex`, сверяет `SHA-256` по `SHA256SUMS.txt`, скачивает патч и сам перезапускает приложение.
+
+---
+
+## Пошаговый гайд: от прокси до первых вызовов моделей
+
+### Шаг 1. Добавь свои прокси-ноды («Подключение»)
+
+Открой вкладку **«Подключение»**:
+
+![Nodes setup](docs/screenshots/nodes.png)
+
+Добавить прокси можно тремя способами:
+- **По одной вручную:** укажи метку (`us-nyc-01`), тип (`HTTP / CONNECT` или `SOCKS5h`), хост/IP, порт, логин/пароль (если есть), страну (`US`, `DE`, `NL`, ...) и город → нажми **`+ Добавить`**.
+- **Списком URI:** нажми **`Вставить списком URI`** и вставь сразу пачку строк вида `http://user:pass@ip:port` или `socks5h://user:pass@ip:port`.
+- **Через JSON:** кнопка **`Импорт nodes JSON`**.
+
+После добавления нажми **`Проверить все`** — программа замерит пинг, подтвердит реальный `Exit IP` и переведёт рабочие ноды в статус `ONLINE`.
+
+> [!TIP]
+> Ниже на этой же вкладке можно включить **автопереключение по порогу квоты** (например, уводить аккаунт в ротацию при остатке `< 5%`) и **Strict fail-closed по умолчанию**.
+
+---
+
+### Шаг 2. Создай профиль-клетку и авторизуй Codex («Аккаунты»)
+
+Открой вкладку **«Аккаунты»** и нажми **`+ Добавить`**:
+
+![Accounts grid](docs/screenshots/accounts.png)
+
+В открывшемся окне выбери **`Профиль в клетке (KC Browser)`**:
+
+![Create cage modal](docs/screenshots/add-cage-modal.png)
+
+1. Введи понятное имя профиля (например, `codex_us_01`).
+2. Выбери прокси-ноду из списка — страна, часовой пояс (`America/New_York`, `Europe/Berlin` и т.д.) и язык (`en-US`, `de-DE`...) подтянутся под ноду автоматически.
+3. Оставь галочку **`Strict fail-closed`**, чтобы браузер клетки никогда не вышел в сеть напрямую без прокси.
+4. Нажми **`Создать и сразу OAuth`**:
+   - Запустится изолированный Chromium через локальный форвардер выбранной ноды.
+   - Откроется встроенная диагностика (`Exit IP`, WebRTC, DNS, TZ/Lang).
+   - Войди в свой аккаунт ChatGPT / OpenAI и подтверди OAuth-доступ — токен зашифруется в локальном Windows DPAPI + AES-256-GCM Vault, а плитка сразу получит статус `ACTIVE` / `READY`, тариф (`Plus`/`Pro`) и живые полоски квот `5ч` / `Неделя`.
+
+> [!NOTE]
+> Для простых тестов можно выбрать и **«Прямой аккаунт (без клетки)»** или импортировать текущий `~/.codex/auth.json`, но для постоянной мультиакк-работы все основные аккаунты лучше держать именно в клетках. Кнопки на плитке позволяют в 1 клик переключить системный `~/.codex/auth.json` (**`> CLI`**) или обновить квоты (**`Квота`**).
+
+---
+
+### Шаг 3. Подключи Codex CLI / агентов и «коль» модели («API Шлюз» и «Логи»)
+
+Открой вкладку **«API Шлюз»**:
+
+![API Gateway](docs/screenshots/gateway.png)
+
+Скопируй **Base URL** (`http://127.0.0.1:17420/v1`) и **Master Key** (`sk-cage-...`, через кнопку **`Показать`** / **`Копировать`**), либо выпусти отдельный ключ клиента внизу (`+ Выпустить ключ`).
+
+#### Вариант A: Запуск через официальный `codex` CLI
+
+Добавь провайдера в `%USERPROFILE%\.codex\config.toml` (или в отдельный `CODEX_HOME`):
+
+```toml
+model_provider = "cage"
+
+[model_providers.cage]
+name = "CAGE CODEX"
+base_url = "http://127.0.0.1:17420/v1"
+wire_api = "responses"
+env_key = "CAGE_API_KEY"
+```
+
+Передай ключ в окружение и вызывай нужную модель:
 
 ```powershell
-# 1. Build frontend assets (embedded into Rust binary at compile time)
+$env:CAGE_API_KEY = "sk-cage-ВАШ_КЛЮЧ"
+
+codex exec -m gpt-6.2-astra "Ответь одним словом: PONG"
+codex exec -m gpt-6.2-sol "Разбери ошибку в логах..."
+codex exec -m gpt-6.1-sol "Напиши unit-тест..."
+codex exec -m gpt-6-astra "Проверь архитектуру..."
+codex exec -m gpt-6-luna "Сделай быстрый обзор..."
+```
+
+#### Вариант B: Прямой вызов по HTTP / Python (`Responses` или `Chat Completions`)
+
+- Эндпоинты: `/v1/models`, `/v1/responses`, `/v1/chat/completions` (со стримингом SSE).
+- По умолчанию шлюз сам выбирает свободный аккаунт с лучшей квотой через её закреплённую прокси-ноду.
+- Если нужно отправить запрос строго через конкретный профиль-клетку — добавь HTTP-заголовок `X-Cage-Id: <cage_id>`.
+
+```python
+import json, urllib.request
+
+req = urllib.request.Request(
+    "http://127.0.0.1:17420/v1/responses",
+    data=json.dumps({
+        "model": "gpt-6.2-astra",
+        "input": [{"role": "user", "content": "Reply with PONG"}],
+        "stream": True,
+    }).encode(),
+    headers={
+        "Authorization": "Bearer sk-cage-ВАШ_КЛЮЧ",
+        "Content-Type": "application/json",
+        # "X-Cage-Id": "cage_...",  # опционально: прибить запрос к конкретной клетке
+    },
+)
+with urllib.request.urlopen(req) as resp:
+    print(resp.read().decode())
+```
+
+#### Контроль токенов и маршрутизации
+
+Все запросы в реальном времени видны на **Дашборде** и на вкладке **«Логи»** (модель, статус, входные/кэш/выходные токены, задержка и события планировщика):
+
+![Logs and telemetry](docs/screenshots/logs.png)
+
+---
+
+## Поддержка, доработки, Happ / VPN и Pull Requests
+
+Текущего функционала программы автору уже хватает с головой, поэтому крупное развитие своими силами не планируется — **но любые ваши доработки приветствуются!**
+
+- **Обязательно кидайте Pull Requests (`PR`)** — все полезные улучшения будут рассмотрены и добавлены в основную кодовую базу.
+- **Открывайте [GitHub Issues](https://github.com/BIXXEZ/cage-codex/issues)**, если нашли баг, столкнулись со сбоем или не хватает какой-то интеграции.
+- **Легко расширить под Happ и другие VPN-клиенты:** архитектура прокси-нод (`src/proxy_fwd.rs`, `src/node_manager.rs`, `src/models.rs`) модульная — сюда несложно добавить нативную интеграцию с **Happ**, **Sing-box / Hiddify**, **Clash / Mihomo**, **v2rayN**, **WireGuard** или авто-подхват локальных SOCKS/HTTP-туннелей и подписочных ссылок (`vless://`, `vmess://`, `trojan://`). Разработчики и ИИ-агенты могут ориентироваться на [`AGENTS.md`](AGENTS.md) при подготовке PR.
+
+---
+
+## Сборка из исходников
+
+Требования: стабильный toolchain **Rust**, **Node.js 20+** и **NSIS** (для сборки установщика; `@tauri-apps/cli` также подтягивает портативный NSIS автоматически).
+
+```powershell
+# 1. Сборка фронтенда (встраивается в Rust-бинарник через build.rs)
 cd frontend
 npm ci
 npm run build
 cd ..
 
-# 2. Run all tests
+# 2. Юнит- и интеграционные тесты
 cargo test --workspace
 
-# 3. Build standalone desktop + CLI release binaries
+# 3. Релизные бинарники (CLI + Desktop)
 cargo build --release --workspace
 
-# 4. Build Windows NSIS setup installer (target\release\bundle\nsis\*.exe)
+# 4. Сборка Windows NSIS-установщика -> target\release\bundle\nsis\*.exe
 .\frontend\node_modules\.bin\tauri.cmd build --bundles nsis
 ```
 
-### Headless CLI Usage
+### Автономный CLI-режим (headless)
 
 ```powershell
-# Start daemon on 127.0.0.1:17420
+# Запуск только бэкенда и шлюза без окна на 127.0.0.1:17420
 .\target\release\cage-codex.exe serve
 
-# Optional: import proxy nodes JSON
+# Импорт списка нод из JSON
 .\target\release\cage-codex.exe import-nodes .\nodes.json
 
-# Check storage footprint vs 2 GB budget
+# Проверка расхода диска относительно бюджета 2 ГБ
 .\target\release\cage-codex.exe storage
 ```
+
+---
+
+## Архитектура проекта
+
+- `src/profile_manager.rs` — управление изолированными Chromium-профилями (`--user-data-dir`, чистка кэшей без потери кук/сессий, `CODEX_HOME`).
+- `src/proxy_fwd.rs`, `src/node_manager.rs` — встроенные локальные HTTP/CONNECT и SOCKS5h форвардеры (fail-closed) и проверка здоровья нод.
+- `src/diagnostics.rs`, `src/cdp.rs` — проверка `Exit IP`, WebRTC/DNS утечек, timezone и locale внутри браузера клетки.
+- `src/codex_auth.rs`, `src/vault.rs` — OAuth PKCE, хранение секретов (Windows DPAPI + AES-256-GCM), проверка квот и авто-рефреш.
+- `src/gateway.rs`, `src/gateway_chat.rs`, `src/scheduler.rs` — OpenAI `/v1/*` шлюз, трансляция Chat ↔ Responses SSE, балансировка по квотам, cooldown и ретраи.
+- `src/updater.rs` — проверка и установка патчей из GitHub Releases с верификацией `SHA-256`.
+- `src/control_api.rs`, `src-tauri/` — Control API, встроенный React UI (`build.rs`) и Tauri v2 десктоп-оболочка.
