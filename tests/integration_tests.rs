@@ -18,7 +18,7 @@ use cage_codex::config::AppConfig;
 use cage_codex::control_api::build_router;
 use cage_codex::models::{
     AuthType, CodexBinding, CreateNodeRequest, CreateProfileRequest, ProfileEnvConfig,
-    ProxyScheme, SchedulerState, SessionStatus, UpdateSessionRequest, VaultSecretPayload,
+    ProxyScheme, QuotaSnapshot, SchedulerState, SessionStatus, UpdateSessionRequest, VaultSecretPayload,
 };
 use cage_codex::proxy_fwd::{ForwarderHandle, UpstreamTarget};
 use cage_codex::redact::redact_secrets;
@@ -312,6 +312,102 @@ async fn test_scheduler_fsm_affinity_and_cooldown_recovery() {
 }
 
 #[tokio::test]
+async fn test_gateway_responses_stream_sends_accept_and_returns_sse() {
+    #[derive(Clone)]
+    struct MockAcceptUpstream {
+        accepts: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn mock_responses(
+        State(st): State<MockAcceptUpstream>,
+        headers: HeaderMap,
+    ) -> Response {
+        let accept = headers
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        st.accepts.lock().unwrap().push(accept);
+        let sse = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"sse ok\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_accept_sse\",\"usage\":{\"input_tokens\":11,\"output_tokens\":3}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        (
+            StatusCode::OK,
+            [("content-type", "text/event-stream")],
+            sse,
+        )
+            .into_response()
+    }
+
+    let up_state = MockAcceptUpstream {
+        accepts: Arc::new(Mutex::new(Vec::new())),
+    };
+    let up_router = Router::new()
+        .route("/codex/responses", post(mock_responses))
+        .with_state(up_state.clone());
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = up_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(up_listener, up_router).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp);
+    cfg.codex_backend_base = format!("http://127.0.0.1:{up_port}/codex");
+    let eng = CageEngine::open_in_memory(cfg).unwrap();
+    let master_key = eng.gateway.ensure_default_client_key().unwrap();
+    insert_test_binding(&eng, "bind_accept_sse", AuthType::Oauth);
+    let app = build_router(eng.clone());
+
+    let req = json!({
+        "model": "gpt-6.2-sol",
+        "input": "Say hi",
+        "stream": true
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("authorization", format!("Bearer {master_key}"))
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream")
+                .body(Body::from(req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let downstream_ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        downstream_ct.to_ascii_lowercase().contains("text/event-stream"),
+        "downstream content-type was {downstream_ct}"
+    );
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body_txt = String::from_utf8_lossy(&body_bytes);
+    assert!(body_txt.contains("response.output_text.delta"));
+    assert!(body_txt.contains("response.completed"));
+
+    let accepts = up_state.accepts.lock().unwrap();
+    assert_eq!(accepts.len(), 1);
+    assert!(
+        accepts[0].to_ascii_lowercase().contains("text/event-stream"),
+        "upstream accept was {:?}",
+        accepts[0]
+    );
+}
+
+#[tokio::test]
 async fn test_gateway_end_to_end_chat_and_sse_translation_and_control_api() {
     // Mock upstream OpenAI + Codex backend HTTP server
     #[derive(Clone)]
@@ -462,6 +558,7 @@ async fn test_gateway_end_to_end_chat_and_sse_translation_and_control_api() {
     let v: Value = serde_json::from_slice(&body_bytes).unwrap();
     assert_eq!(v["choices"][0]["message"]["content"], "Hello CAGE");
     assert_eq!(v["usage"]["total_tokens"], 120);
+    assert_eq!(v["usage"]["prompt_tokens_details"]["cached_tokens"], 40);
 
     // Verify ChatGPT-Account-Id header was passed and telemetry + quota recorded
     assert_eq!(up_state.calls.lock().unwrap().as_slice(), &["codex:acct_777"]);
@@ -1168,4 +1265,677 @@ async fn test_gateway_retries_after_upstream_401_with_refreshed_oauth_token() {
         state.auth_headers.lock().unwrap().as_slice(),
         &["Bearer acc-old".to_string(), "Bearer acc-new".to_string()]
     );
+}
+
+#[tokio::test]
+async fn test_gateway_sticky_prefix_affinity_turn_state_and_cooldown_failover() {
+    #[derive(Clone, Debug)]
+    struct CapturedCall {
+        account_id: String,
+        session_hdr: Option<String>,
+        turn_state_hdr: Option<String>,
+        prompt_cache_key: Option<String>,
+        client_request_id: Option<String>,
+    }
+
+    #[derive(Clone)]
+    struct MockStickyUpstream {
+        calls: Arc<Mutex<Vec<CapturedCall>>>,
+    }
+
+    async fn mock_responses(
+        State(st): State<MockStickyUpstream>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let acct = headers
+            .get("chatgpt-account-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let sess = headers
+            .get("session_id")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let ts = headers
+            .get("x-codex-turn-state")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let pck = body
+            .get("prompt_cache_key")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let client_request_id = headers
+            .get("x-client-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let idx = {
+            let mut g = st.calls.lock().unwrap();
+            g.push(CapturedCall {
+                account_id: acct.clone(),
+                session_hdr: sess,
+                turn_state_hdr: ts,
+                prompt_cache_key: pck,
+                client_request_id,
+            });
+            g.len()
+        };
+        let used_pct = if idx == 1 { "45.0" } else { "5.0" };
+        let resp_ts = format!("ts_pod_{acct}_{idx}");
+        let sse = format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"ok_{idx}\"}}\n\n\
+             data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_{idx}\",\"usage\":{{\"input_tokens\":1000,\"output_tokens\":20,\"input_tokens_details\":{{\"cached_tokens\":900}}}}}}}}\n\n"
+        );
+        (
+            StatusCode::OK,
+            [
+                ("content-type", "text/event-stream".to_string()),
+                ("x-codex-turn-state", resp_ts),
+                ("x-codex-primary-used-percent", used_pct.to_string()),
+            ],
+            sse,
+        )
+            .into_response()
+    }
+
+    let up_state = MockStickyUpstream {
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let up_router = Router::new()
+        .route("/codex/responses", post(mock_responses))
+        .with_state(up_state.clone());
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = up_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(up_listener, up_router).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp);
+    cfg.codex_backend_base = format!("http://127.0.0.1:{up_port}/codex");
+
+    let eng = CageEngine::open_in_memory(cfg).unwrap();
+    let master_key = eng.gateway.ensure_default_client_key().unwrap();
+
+    for (suffix, acct) in [("a", "acct_sticky_a"), ("b", "acct_sticky_b")] {
+        let prof = eng
+            .profiles
+            .create_profile(CreateProfileRequest {
+                display_name: format!("Sticky {suffix}"),
+                slug: Some(format!("sticky-{suffix}")),
+                primary_node_id: None,
+                backup_node_ids: vec![],
+                env_config: ProfileEnvConfig::default(),
+                inherit_node_env: None,
+                is_caged: Some(false),
+            })
+            .unwrap();
+        let sec_id = format!("sec_sticky_{suffix}");
+        eng.db
+            .put_secret(
+                &sec_id,
+                "codex_oauth",
+                &VaultSecretPayload::OAuthTokens {
+                    access_token: format!("acc-{suffix}"),
+                    refresh_token: format!("ref-{suffix}"),
+                    id_token: None,
+                    chatgpt_account_id: Some(acct.into()),
+                    email: Some(format!("{suffix}@sticky.local")),
+                },
+            )
+            .unwrap();
+        let now = cage_codex::db::Database::now_iso();
+        eng.db
+            .insert_binding(
+                &CodexBinding {
+                    id: format!("bind_sticky_{suffix}"),
+                    cage_id: prof.id,
+                    auth_type: AuthType::Oauth,
+                    account_label: format!("Sticky {suffix}"),
+                    plan: "Plus".into(),
+                    chatgpt_account_id: Some(acct.into()),
+                    email: Some(format!("{suffix}@sticky.local")),
+                    token_expires_at: Some("2099-01-01T00:00:00Z".into()),
+                    last_refresh_at: Some(now.clone()),
+                    scheduler_state: SchedulerState::Ready,
+                    cooldown_until: None,
+                    concurrency_limit: 2,
+                    active_requests: 0,
+                    fail_streak: 0,
+                    pool_eligible: true,
+                    last_error: None,
+                    created_at: now.clone(),
+                    updated_at: now,
+                },
+                &sec_id,
+            )
+            .unwrap();
+    }
+
+    let app = build_router(eng.clone());
+
+    // Turn 1 of Conv A (no explicit prompt_cache_key / session headers).
+    // Mock returns x-codex-primary-used-percent: 45.0 for this first account so unpinned auto would flip away (without tripping the 5% auto-switch floor).
+    let conv_a_turn1 = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [
+            { "role": "system", "content": "You are SLRR2 worker." },
+            { "role": "user", "content": "Analyze transmission ratio bug." }
+        ],
+        "stream": false
+    });
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", format!("Bearer {master_key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(conv_a_turn1.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let r1_ts = r1
+        .headers()
+        .get("x-codex-turn-state")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+
+    // Turn 2 of Conv A (appended assistant + user message, still no explicit session headers/keys).
+    let conv_a_turn2 = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [
+            { "role": "system", "content": "You are SLRR2 worker." },
+            { "role": "user", "content": "Analyze transmission ratio bug." },
+            { "role": "assistant", "content": "Inspecting Diff.cs..." },
+            { "role": "user", "content": "Patch line 42." }
+        ],
+        "stream": false
+    });
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", format!("Bearer {master_key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(conv_a_turn2.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    // Turn 3: Unrelated Conv B must get a distinct cache key and route to the healthier 2nd account.
+    let conv_b_turn1 = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [
+            { "role": "system", "content": "You are SLRR2 worker." },
+            { "role": "user", "content": "Check suspension camber." }
+        ],
+        "stream": false
+    });
+    let r3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", format!("Bearer {master_key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(conv_b_turn1.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+
+    // Put Conv A's pinned binding into RateLimited (>5s cooldown), then send Turn 4 of Conv A -> must fail over immediately without sending stale turn-state.
+    let (first_acct, first_bind_id) = {
+        let g = up_state.calls.lock().unwrap();
+        let a = g[0].account_id.clone();
+        let bid = if a == "acct_sticky_a" { "bind_sticky_a" } else { "bind_sticky_b" };
+        (a, bid.to_string())
+    };
+    eng.db
+        .update_binding_state(
+            &first_bind_id,
+            SchedulerState::RateLimited,
+            Some("2099-01-01T00:00:00Z"),
+            1,
+            Some("429 upstream limit"),
+        )
+        .unwrap();
+
+    let conv_a_turn4 = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [
+            { "role": "system", "content": "You are SLRR2 worker." },
+            { "role": "user", "content": "Analyze transmission ratio bug." },
+            { "role": "assistant", "content": "Patched Diff.cs" },
+            { "role": "user", "content": "Run tests." }
+        ],
+        "stream": false
+    });
+    let r4 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", format!("Bearer {master_key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(conv_a_turn4.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), StatusCode::OK);
+
+    let captured = up_state.calls.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+
+    // Conv A Turn 1 & Turn 2 stayed pinned to the exact same account, session_id, and prompt_cache_key.
+    assert_eq!(captured[0].account_id, first_acct);
+    assert_eq!(captured[1].account_id, first_acct);
+    assert!(captured[0].prompt_cache_key.is_some());
+    assert_eq!(captured[0].prompt_cache_key, captured[1].prompt_cache_key);
+    assert!(captured[0].session_hdr.is_some());
+    assert_eq!(captured[0].session_hdr, captured[1].session_hdr);
+    assert!(
+        captured[0]
+            .client_request_id
+            .as_deref()
+            .is_some_and(|v| v.starts_with("tr_"))
+    );
+    assert!(
+        captured[1]
+            .client_request_id
+            .as_deref()
+            .is_some_and(|v| v.starts_with("tr_"))
+    );
+    assert_ne!(captured[0].client_request_id, captured[1].client_request_id);
+
+    // Downstream got Turn 1's pod turn-state and Gateway automatically echoed it on Turn 2.
+    assert_eq!(r1_ts.as_deref(), Some(format!("ts_pod_{first_acct}_1").as_str()));
+    assert_eq!(captured[0].turn_state_hdr, None);
+    assert_eq!(
+        captured[1].turn_state_hdr.as_deref(),
+        Some(format!("ts_pod_{first_acct}_1").as_str())
+    );
+
+    // Conv B hashed distinctly, avoided Conv A's 45%-used account, and did not receive Conv A's turn-state.
+    assert_ne!(captured[2].account_id, first_acct);
+    assert_ne!(captured[2].prompt_cache_key, captured[0].prompt_cache_key);
+    assert_eq!(captured[2].turn_state_hdr, None);
+
+    // Conv A Turn 4 failed over cleanly to the non-rate-limited account without leaking the old binding's turn-state.
+    assert_ne!(captured[3].account_id, first_acct);
+    assert_eq!(captured[3].prompt_cache_key, captured[0].prompt_cache_key);
+    assert_eq!(captured[3].turn_state_hdr, None);
+}
+
+fn insert_test_binding(eng: &CageEngine, binding_id: &str, auth_type: AuthType) {
+    let prof = eng
+        .profiles
+        .create_profile(CreateProfileRequest {
+            display_name: format!("Quota cage {binding_id}"),
+            slug: Some(format!("quota-{binding_id}")),
+            primary_node_id: None,
+            backup_node_ids: vec![],
+            env_config: ProfileEnvConfig::default(),
+            inherit_node_env: None,
+            is_caged: Some(false),
+        })
+        .unwrap();
+    let secret_id = format!("sec_{binding_id}");
+    let account_id = format!("acct_{binding_id}");
+    let payload = match auth_type {
+        AuthType::ApiKey => VaultSecretPayload::ApiKey {
+            api_key: format!("sk-{binding_id}"),
+            organization: None,
+        },
+        AuthType::Oauth => VaultSecretPayload::OAuthTokens {
+            access_token: format!("acc-{binding_id}"),
+            refresh_token: format!("ref-{binding_id}"),
+            id_token: None,
+            chatgpt_account_id: Some(account_id.clone()),
+            email: Some(format!("{binding_id}@quota.local")),
+        },
+    };
+    eng.db.put_secret(&secret_id, "test", &payload).unwrap();
+    let now = cage_codex::db::Database::now_iso();
+    eng.db
+        .insert_binding(
+            &CodexBinding {
+                id: binding_id.into(),
+                cage_id: prof.id,
+                auth_type,
+                account_label: format!("Quota {binding_id}"),
+                plan: "Plus".into(),
+                chatgpt_account_id: (auth_type == AuthType::Oauth).then_some(account_id),
+                email: Some(format!("{binding_id}@quota.local")),
+                token_expires_at: Some("2099-01-01T00:00:00Z".into()),
+                last_refresh_at: (auth_type == AuthType::Oauth).then_some(now.clone()),
+                scheduler_state: SchedulerState::Ready,
+                cooldown_until: None,
+                concurrency_limit: 1,
+                active_requests: 0,
+                fail_streak: 0,
+                pool_eligible: true,
+                last_error: None,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            &secret_id,
+        )
+        .unwrap();
+}
+
+fn test_quota(
+    binding_id: &str,
+    used_5h: f64,
+    reset_5h: chrono::DateTime<chrono::Utc>,
+    used_7d: f64,
+    reset_7d: chrono::DateTime<chrono::Utc>,
+) -> QuotaSnapshot {
+    QuotaSnapshot {
+        binding_id: binding_id.into(),
+        window_5h_used_pct: Some(used_5h),
+        window_5h_reset_at: Some(reset_5h.to_rfc3339()),
+        window_7d_used_pct: Some(used_7d),
+        window_7d_reset_at: Some(reset_7d.to_rfc3339()),
+        rpm_remaining: None,
+        tpm_remaining: None,
+        rpm_limit: None,
+        tpm_limit: None,
+        source: "test".into(),
+        updated_at: cage_codex::db::Database::now_iso(),
+    }
+}
+
+fn binding_state(eng: &CageEngine, binding_id: &str) -> CodexBinding {
+    eng.db
+        .get_binding_with_secret_id(binding_id)
+        .unwrap()
+        .unwrap()
+        .0
+}
+
+fn cooldown_remaining_secs(b: &CodexBinding) -> i64 {
+    let until = chrono::DateTime::parse_from_rfc3339(
+        b.cooldown_until.as_deref().expect("cooldown_until"),
+    )
+    .unwrap()
+    .with_timezone(&chrono::Utc);
+    (until - chrono::Utc::now()).num_seconds()
+}
+
+#[test]
+fn test_effective_used_pct_expired_reset_windows_are_zero() {
+    let now = chrono::Utc::now();
+    let past = (now - chrono::Duration::seconds(1)).to_rfc3339();
+    let future = (now + chrono::Duration::seconds(3600)).to_rfc3339();
+    assert_eq!(
+        cage_codex::scheduler::effective_used_pct(Some(99.9), Some(&past), now),
+        Some(0.0)
+    );
+    assert_eq!(
+        cage_codex::scheduler::effective_used_pct(Some(96.0), Some(&future), now),
+        Some(96.0)
+    );
+    assert_eq!(
+        cage_codex::scheduler::effective_used_pct(Some(42.0), Some("not-a-date"), now),
+        Some(42.0)
+    );
+    assert_eq!(cage_codex::scheduler::effective_used_pct(None, Some(&past), now), Some(0.0));
+}
+
+#[tokio::test]
+async fn test_scheduler_sticky_ignores_soft_96pct_and_fails_over_at_hard_99_5pct() {
+    let tmp = TempDir::new().unwrap();
+    let eng = CageEngine::open_in_memory(test_config(&tmp)).unwrap();
+    insert_test_binding(&eng, "bind_soft_hot", AuthType::ApiKey);
+
+    let lease1 = eng
+        .scheduler
+        .acquire_slot(&AcquireRequest {
+            session_key: Some("sess-hot-cache".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(lease1.binding.id, "bind_soft_hot");
+    lease1
+        .finish(DispatchOutcome::Success { headers: HeaderQuotaHint::default() })
+        .await;
+
+    insert_test_binding(&eng, "bind_soft_cold", AuthType::ApiKey);
+    let future = chrono::Utc::now() + chrono::Duration::seconds(3600);
+    eng.db
+        .upsert_quota(&test_quota("bind_soft_hot", 96.0, future, 10.0, future))
+        .unwrap();
+    eng.db
+        .upsert_quota(&test_quota("bind_soft_cold", 10.0, future, 10.0, future))
+        .unwrap();
+
+    let lease2 = eng
+        .scheduler
+        .acquire_slot(&AcquireRequest {
+            session_key: Some("sess-hot-cache".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(lease2.binding.id, "bind_soft_hot");
+    lease2
+        .finish(DispatchOutcome::Success { headers: HeaderQuotaHint::default() })
+        .await;
+
+    eng.db
+        .upsert_quota(&test_quota("bind_soft_hot", 99.5, future, 10.0, future))
+        .unwrap();
+    let lease3 = eng
+        .scheduler
+        .acquire_slot(&AcquireRequest {
+            session_key: Some("sess-hot-cache".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(lease3.binding.id, "bind_soft_cold");
+    lease3
+        .finish(DispatchOutcome::Success { headers: HeaderQuotaHint::default() })
+        .await;
+}
+
+#[tokio::test]
+async fn test_scheduler_expired_quota_window_recovers_and_weekly_pct_breaks_ties() {
+    let tmp = TempDir::new().unwrap();
+    let eng = CageEngine::open_in_memory(test_config(&tmp)).unwrap();
+    insert_test_binding(&eng, "bind_weekly_high", AuthType::ApiKey);
+    insert_test_binding(&eng, "bind_weekly_low", AuthType::ApiKey);
+    let future = chrono::Utc::now() + chrono::Duration::seconds(3600);
+    eng.db
+        .upsert_quota(&test_quota("bind_weekly_high", 20.0, future, 98.0, future))
+        .unwrap();
+    eng.db
+        .upsert_quota(&test_quota("bind_weekly_low", 20.0, future, 33.0, future))
+        .unwrap();
+
+    let lease = eng.scheduler.acquire_slot(&AcquireRequest::default()).await.unwrap();
+    assert_eq!(lease.binding.id, "bind_weekly_low");
+    lease
+        .finish(DispatchOutcome::Success { headers: HeaderQuotaHint::default() })
+        .await;
+
+    let past = chrono::Utc::now() - chrono::Duration::seconds(5);
+    eng.db
+        .upsert_quota(&test_quota("bind_weekly_high", 99.9, past, 99.9, past))
+        .unwrap();
+    eng.db
+        .upsert_quota(&test_quota("bind_weekly_low", 0.0, future, 0.0, future))
+        .unwrap();
+    let lease_expired = eng.scheduler.acquire_slot(&AcquireRequest::default()).await.unwrap();
+    assert_eq!(lease_expired.binding.id, "bind_weekly_high");
+    lease_expired
+        .finish(DispatchOutcome::Success { headers: HeaderQuotaHint::default() })
+        .await;
+}
+
+#[tokio::test]
+async fn test_scheduler_rate_limited_quota_reset_extends_cooldown_beyond_retry_after() {
+    let tmp = TempDir::new().unwrap();
+    let eng = CageEngine::open_in_memory(test_config(&tmp)).unwrap();
+    insert_test_binding(&eng, "bind_rate_quota", AuthType::ApiKey);
+    let lease = eng.scheduler.acquire_slot(&AcquireRequest::default()).await.unwrap();
+    let reset = chrono::Utc::now() + chrono::Duration::seconds(3600);
+    lease
+        .finish(DispatchOutcome::RateLimited {
+            retry_after_secs: 60,
+            headers: HeaderQuotaHint {
+                window_5h_used_pct: Some(100.0),
+                window_5h_reset_at: Some(reset.to_rfc3339()),
+                ..Default::default()
+            },
+            reason: "429 quota exhausted".into(),
+        })
+        .await;
+
+    let b = binding_state(&eng, "bind_rate_quota");
+    assert_eq!(b.scheduler_state, SchedulerState::RateLimited);
+    let remaining = cooldown_remaining_secs(&b);
+    assert!(remaining > 3500, "cooldown should track the 3600s quota reset, got {remaining}s");
+    assert!(remaining <= 3605, "cooldown overshot reset window: {remaining}s");
+}
+
+#[tokio::test]
+async fn test_gateway_429_quota_headers_extend_binding_cooldown() {
+    #[derive(Clone)]
+    struct Mock429State {
+        calls: Arc<Mutex<usize>>,
+    }
+    async fn mock_429(State(st): State<Mock429State>) -> Response {
+        *st.calls.lock().unwrap() += 1;
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [
+                ("content-type", "application/json"),
+                ("retry-after", "60"),
+                ("x-codex-primary-used-percent", "100.0"),
+                ("x-codex-primary-reset-after-seconds", "3600"),
+            ],
+            "{\"error\":{\"message\":\"quota exhausted\"}}",
+        )
+            .into_response()
+    }
+
+    let state = Mock429State { calls: Arc::new(Mutex::new(0)) };
+    let up_router = Router::new()
+        .route("/codex/responses", post(mock_429))
+        .with_state(state.clone());
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = up_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(up_listener, up_router).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp);
+    cfg.codex_backend_base = format!("http://127.0.0.1:{up_port}/codex");
+    let eng = CageEngine::open_in_memory(cfg).unwrap();
+    let master_key = eng.gateway.ensure_default_client_key().unwrap();
+    insert_test_binding(&eng, "bind_gateway_429", AuthType::Oauth);
+    let app = build_router(eng.clone());
+
+    let req = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [{ "role": "user", "content": "hit quota" }],
+        "stream": false
+    });
+    let _resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", format!("Bearer {master_key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(*state.calls.lock().unwrap(), 1);
+    let b = binding_state(&eng, "bind_gateway_429");
+    assert_eq!(b.scheduler_state, SchedulerState::RateLimited);
+    let remaining = cooldown_remaining_secs(&b);
+    assert!(remaining > 3500, "429 cooldown should follow reset headers, got {remaining}s");
+    assert!(remaining <= 3605, "429 cooldown overshot reset window: {remaining}s");
+}
+
+#[tokio::test]
+async fn test_gateway_success_at_100pct_proactively_parks_binding_and_exposes_cached_tokens() {
+    async fn mock_success_exhausted() -> Response {
+        let sse = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_quota_success\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":900}}}}\n\n"
+        );
+        (
+            StatusCode::OK,
+            [
+                ("content-type", "text/event-stream"),
+                ("x-codex-primary-used-percent", "100.0"),
+                ("x-codex-primary-reset-after-seconds", "3600"),
+            ],
+            sse,
+        )
+            .into_response()
+    }
+
+    let up_router = Router::new().route("/codex/responses", post(mock_success_exhausted));
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = up_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(up_listener, up_router).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp);
+    cfg.codex_backend_base = format!("http://127.0.0.1:{up_port}/codex");
+    let eng = CageEngine::open_in_memory(cfg).unwrap();
+    let master_key = eng.gateway.ensure_default_client_key().unwrap();
+    insert_test_binding(&eng, "bind_gateway_success_full", AuthType::Oauth);
+    let app = build_router(eng.clone());
+
+    let req = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [{ "role": "user", "content": "finish normally at full quota" }],
+        "stream": false
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", format!("Bearer {master_key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["usage"]["prompt_tokens_details"]["cached_tokens"], 900);
+
+    let b = binding_state(&eng, "bind_gateway_success_full");
+    assert_eq!(b.scheduler_state, SchedulerState::RateLimited);
+    let remaining = cooldown_remaining_secs(&b);
+    assert!(remaining > 3500, "success parking should follow reset headers, got {remaining}s");
+    assert!(remaining <= 3605, "success parking overshot reset window: {remaining}s");
 }

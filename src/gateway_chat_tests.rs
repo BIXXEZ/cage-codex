@@ -352,3 +352,157 @@ fn assemble_sse_into_json_uses_output_text_done_when_deltas_are_absent() {
         .expect("assembled json");
     assert_eq!(assembled["choices"][0]["message"]["content"], "complete text");
 }
+
+#[test]
+fn chat_to_responses_preserves_prompt_cache_fields() {
+    let req = json!({
+        "model": "gpt-6.2-sol",
+        "prompt_cache_key": "cache-key-abc",
+        "prompt_cache_retention": "24h",
+        "messages": [
+            { "role": "user", "content": "hello" }
+        ]
+    });
+    let out = chat_completions_to_codex_responses(&req);
+    assert_eq!(out["prompt_cache_key"], "cache-key-abc");
+    assert_eq!(out["prompt_cache_retention"], "24h");
+}
+
+#[test]
+fn resolve_session_identity_and_derive_uuid_are_stable_across_turns_and_formats() {
+    let empty_hdrs = axum::http::HeaderMap::new();
+
+    // Explicit header wins over body fields.
+    let mut sess_hdrs = axum::http::HeaderMap::new();
+    sess_hdrs.insert("session_id", "hdr-sess-123".parse().unwrap());
+    let chat_with_pck = json!({
+        "model": "gpt-6.2-sol",
+        "prompt_cache_key": "pck-xyz",
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    assert_eq!(
+        crate::gateway::resolve_session_identity(&sess_hdrs, &chat_with_pck, "gpt-6.2-sol"),
+        (Some("hdr:hdr-sess-123".to_string()), Some("hdr-sess-123".to_string()))
+    );
+    assert_eq!(
+        crate::gateway::resolve_session_identity(&empty_hdrs, &chat_with_pck, "gpt-6.2-sol"),
+        (Some("pck:pck-xyz".to_string()), Some("pck-xyz".to_string()))
+    );
+
+    // Without explicit headers or keys, Turn 1 and Turn 2 (appended assistant/tool messages) derive the exact same UUID.
+    let turn1_chat = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [
+            { "role": "system", "content": "You are a helpful coding agent." },
+            { "role": "user", "content": "Fix the cache hit ratio." }
+        ]
+    });
+    let turn2_chat = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [
+            { "role": "system", "content": "You are a helpful coding agent." },
+            { "role": "user", "content": "Fix the cache hit ratio." },
+            { "role": "assistant", "content": "Checking gateway logs..." },
+            { "role": "user", "content": "Also check scheduler." }
+        ]
+    });
+    let turn1_responses = chat_completions_to_codex_responses(&turn1_chat);
+    let turn2_responses = chat_completions_to_codex_responses(&turn2_chat);
+
+    let uuid1_chat = crate::gateway::derive_conversation_uuid(&turn1_chat, "gpt-6.2-sol").unwrap();
+    let uuid2_chat = crate::gateway::derive_conversation_uuid(&turn2_chat, "gpt-6.2-sol").unwrap();
+    let uuid1_resp = crate::gateway::derive_conversation_uuid(&turn1_responses, "gpt-6.2-sol").unwrap();
+    let uuid2_resp = crate::gateway::derive_conversation_uuid(&turn2_responses, "gpt-6.2-sol").unwrap();
+
+    assert_eq!(uuid1_chat, uuid2_chat);
+    assert_eq!(uuid1_chat, uuid1_resp);
+    assert_eq!(uuid1_chat, uuid2_resp);
+    assert_eq!(uuid1_chat.len(), 36);
+
+    // Different initial prompt must produce a distinct session UUID.
+    let other_chat = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [
+            { "role": "system", "content": "You are a helpful coding agent." },
+            { "role": "user", "content": "Unrelated second task." }
+        ]
+    });
+    let other_uuid = crate::gateway::derive_conversation_uuid(&other_chat, "gpt-6.2-sol").unwrap();
+    assert_ne!(uuid1_chat, other_uuid);
+}
+
+#[test]
+fn bound_prompt_cache_key_preserves_short_keys_and_hashes_long_keys() {
+    assert_eq!(crate::gateway::bound_prompt_cache_key("  short-key  "), "short-key");
+    let exactly_64 = "x".repeat(64);
+    assert_eq!(crate::gateway::bound_prompt_cache_key(&exactly_64), exactly_64);
+
+    let long = "cache-key-".repeat(12);
+    let bounded1 = crate::gateway::bound_prompt_cache_key(&long);
+    let bounded2 = crate::gateway::bound_prompt_cache_key(&long);
+    assert_eq!(bounded1, bounded2);
+    assert!(bounded1.starts_with("pck_"));
+    assert!(bounded1.len() <= 64);
+    assert_ne!(bounded1, long);
+}
+
+#[test]
+fn derive_conversation_uuid_ignores_trailing_dynamic_date_lines() {
+    let base_system = "You are a careful coding agent.\nUse tools precisely.";
+    let first_user = "Investigate the scheduler.";
+    let body1 = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [
+            { "role": "system", "content": format!("{base_system}\nToday's date: Sunday, 2026-11-29") },
+            { "role": "user", "content": first_user }
+        ]
+    });
+    let body2 = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [
+            { "role": "system", "content": format!("{base_system}\nToday's date: Monday, 2026-11-30\nCurrent time: 10:15 UTC") },
+            { "role": "user", "content": first_user }
+        ]
+    });
+    assert_eq!(
+        crate::gateway::derive_conversation_uuid(&body1, "gpt-6.2-sol"),
+        crate::gateway::derive_conversation_uuid(&body2, "gpt-6.2-sol")
+    );
+}
+
+#[test]
+fn chat_to_responses_uses_deterministic_ids_for_missing_tool_call_ids() {
+    let req = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{ "type": "function", "function": { "name": "ping", "arguments": "{}" } }]
+            },
+            { "role": "tool", "content": "{\"ok\":true}" }
+        ]
+    });
+    let out1 = chat_completions_to_codex_responses(&req);
+    let out2 = chat_completions_to_codex_responses(&req);
+    assert_eq!(out1, out2);
+    assert_eq!(out1["input"][0]["call_id"], "call_tool_1");
+    assert_eq!(out1["input"][1]["call_id"], "call_out_1");
+}
+
+#[test]
+fn response_done_is_terminal_and_preserves_cached_token_details() {
+    let sse = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n",
+        "data: {\"type\":\"response.done\",\"response\":{\"id\":\"resp_done\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}],\"usage\":{\"input_tokens\":11,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":9}}}}\n\n"
+    );
+    let mut frames = SseFrames::default();
+    let mut chat = ChatStream::new("gpt-6.2-sol", "tr_done_terminal", true);
+    let mut emitted = Vec::new();
+    frames.push(sse.as_bytes(), |frame| emitted.extend(chat.frame(frame)));
+    frames.finish(|frame| emitted.extend(chat.frame(frame)));
+    assert!(chat.ended);
+    let parsed: Vec<Value> = emitted.iter().filter_map(|s| sse_json(s)).collect();
+    let usage_chunk = parsed.last().expect("usage chunk");
+    assert_eq!(usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 9);
+}

@@ -40,6 +40,7 @@ pub struct ApiGateway {
     auth: CodexAuthManager,
     scheduler: ResourceScheduler,
     clients: Arc<RwLock<HashMap<(String, u16), reqwest::Client>>>,
+    turn_states: Arc<RwLock<HashMap<(String, String), (String, Instant)>>>,
 }
 
 impl ApiGateway {
@@ -57,7 +58,35 @@ impl ApiGateway {
             auth,
             scheduler,
             clients: Arc::new(RwLock::new(HashMap::new())),
+            turn_states: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    async fn get_turn_state(&self, binding_id: &str, session_id: &str) -> Option<String> {
+        let map = self.turn_states.read().await;
+        map.get(&(binding_id.to_string(), session_id.to_string()))
+            .and_then(|(val, ts)| {
+                if ts.elapsed() <= std::time::Duration::from_secs(3600) {
+                    Some(val.clone())
+                } else {
+                    None
+                }
+            })
+    }
+
+    async fn set_turn_state(&self, binding_id: &str, session_id: &str, value: String) {
+        let mut map = self.turn_states.write().await;
+        if map.len() >= 2048 {
+            let cutoff = std::time::Duration::from_secs(3600);
+            map.retain(|_, (_, ts)| ts.elapsed() <= cutoff);
+            if map.len() >= 2048 {
+                map.clear();
+            }
+        }
+        map.insert(
+            (binding_id.to_string(), session_id.to_string()),
+            (value, Instant::now()),
+        );
     }
 
     /// Provision or load the default local client key stored inside the DPAPI Vault.
@@ -168,7 +197,7 @@ impl ApiGateway {
 
         let mut builder = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(conn_cfg.connect_timeout_secs.max(2)))
-            .timeout(std::time::Duration::from_secs(conn_cfg.request_timeout_secs.max(5)));
+            .read_timeout(std::time::Duration::from_secs(conn_cfg.request_timeout_secs.max(300)));
         if fwd_port != 0 {
             builder = builder.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{fwd_port}"))?);
         } else if use_global {
@@ -278,26 +307,13 @@ async fn dispatch_unified(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let session_key = headers
-        .get("x-cage-session")
-        .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string)
-        .or_else(|| {
-            body.get("previous_response_id")
-                .and_then(|v| v.as_str())
-                .map(|s| format!("resp:{s}"))
-        })
-        .or_else(|| {
-            body.get("prompt_cache_key")
-                .and_then(|v| v.as_str())
-                .map(|s| format!("pck:{s}"))
-        });
+    let (session_key, upstream_session_id) = resolve_session_identity(&headers, &body, &model);
 
     let mut excluded: Vec<String> = Vec::new();
     let max_attempts = if pinned_binding_id.is_some() || pinned_cage_id.is_some() {
         1
     } else {
-        2
+        5
     };
 
     for attempt in 0..max_attempts {
@@ -368,7 +384,7 @@ async fn dispatch_unified(
             .db
             .get_connection_settings(&gw.cfg)
             .unwrap_or_else(|_| crate::models::ConnectionSettings::from_app_config(&gw.cfg));
-        let (target_url, upstream_payload, extra_headers) = match (&binding.auth_type, kind) {
+        let (target_url, mut upstream_payload, mut extra_headers) = match (&binding.auth_type, kind) {
             (AuthType::ApiKey, EndpointKind::Responses) => (
                 format!("{}/responses", conn_cfg.openai_api_base.trim_end_matches('/')),
                 body.clone(),
@@ -414,6 +430,44 @@ async fn dispatch_unified(
             }
         };
 
+        normalize_prompt_cache_key_field(&mut upstream_payload);
+        if let Some(ref sid) = upstream_session_id {
+            if binding.auth_type == AuthType::Oauth || kind == EndpointKind::Responses {
+                if let Some(obj) = upstream_payload.as_object_mut() {
+                    let has_pck = obj
+                        .get("prompt_cache_key")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !has_pck {
+                        obj.insert(
+                            "prompt_cache_key".to_string(),
+                            json!(bound_prompt_cache_key(sid)),
+                        );
+                    }
+                }
+            }
+        }
+        if binding.auth_type == AuthType::Oauth {
+            let cached_ts = match upstream_session_id.as_deref() {
+                Some(sid) if !headers.contains_key("x-codex-turn-state") => {
+                    gw.get_turn_state(&binding_id, sid).await
+                }
+                _ => None,
+            };
+            append_codex_sticky_headers(
+                &headers,
+                upstream_session_id.as_deref(),
+                cached_ts.as_deref(),
+                &mut extra_headers,
+            );
+            let has_client_request_id = extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-client-request-id"));
+            if !has_client_request_id {
+                extra_headers.push(("x-client-request-id".to_string(), trace_id.clone()));
+            }
+        }
+
         let mut req_builder = http_client.post(&target_url).json(&upstream_payload);
         match &secret {
             VaultSecretPayload::ApiKey { api_key, organization } => {
@@ -428,6 +482,12 @@ async fn dispatch_unified(
                 req_builder = req_builder.bearer_auth(access_token);
             }
             _ => {}
+        }
+        let has_accept_header = extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept"));
+        if (binding.auth_type == AuthType::Oauth || wants_stream) && !has_accept_header {
+            req_builder = req_builder.header(axum::http::header::ACCEPT, "text/event-stream");
         }
         for (k, v) in &extra_headers {
             req_builder = req_builder.header(k, v);
@@ -453,6 +513,21 @@ async fn dispatch_unified(
 
         let status = upstream_resp.status();
         let q_hint = parse_quota_headers(upstream_resp.headers());
+        let upstream_turn_state = upstream_resp
+            .headers()
+            .get("x-codex-turn-state")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if status.is_success() {
+            if let (Some(ts), Some(sid)) = (
+                upstream_turn_state.as_ref(),
+                upstream_session_id.as_deref(),
+            ) {
+                gw.set_turn_state(&binding_id, sid, ts.clone()).await;
+            }
+        }
 
         if status.as_u16() == 401 {
             // Try one single-flight refresh on OAuth, otherwise mark AUTH_REQUIRED.
@@ -642,6 +717,7 @@ async fn dispatch_unified(
                 axum::http::header::CACHE_CONTROL,
                 HeaderValue::from_static("no-cache"),
             );
+            attach_turn_state_header(&mut resp, upstream_turn_state.as_deref());
             return resp;
         }
 
@@ -715,12 +791,14 @@ async fn dispatch_unified(
             None,
         );
 
-        return (
+        let mut resp = (
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/json")],
             final_json_bytes,
         )
             .into_response();
+        attach_turn_state_header(&mut resp, upstream_turn_state.as_deref());
+        return resp;
     }
 
     json_error(StatusCode::BAD_GATEWAY, "exhausted retry attempts")
@@ -818,6 +896,32 @@ pub fn hash_bearer_key(raw: &str) -> String {
     hex::encode(h.finalize())
 }
 
+pub fn bound_prompt_cache_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 64 {
+        return trimmed.to_string();
+    }
+    let mut h = Sha256::new();
+    h.update(trimmed.as_bytes());
+    let digest = hex::encode(h.finalize());
+    format!("pck_{}", &digest[..24])
+}
+
+fn normalize_prompt_cache_key_field(payload: &mut Value) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    let Some(raw) = obj.get("prompt_cache_key").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let bounded = bound_prompt_cache_key(raw);
+    if bounded.is_empty() {
+        obj.remove("prompt_cache_key");
+    } else {
+        obj.insert("prompt_cache_key".to_string(), json!(bounded));
+    }
+}
+
 fn normalize_codex_responses_payload(payload: &mut Value) {
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("stream".to_string(), json!(true));
@@ -832,6 +936,7 @@ fn normalize_codex_responses_payload(payload: &mut Value) {
             );
         }
     }
+    normalize_prompt_cache_key_field(payload);
 }
 
 fn extract_usage_from_sse_text(text: &str, usage: &mut UsageSummary) {
@@ -901,5 +1006,234 @@ fn parse_quota_headers(hdrs: &HeaderMap) -> HeaderQuotaHint {
         window_5h_reset_at: reset_iso("x-codex-primary-reset-after-seconds"),
         window_7d_used_pct: parse_f64("x-codex-secondary-used-percent"),
         window_7d_reset_at: reset_iso("x-codex-secondary-reset-after-seconds"),
+    }
+}
+
+fn header_non_empty(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub fn resolve_session_identity(
+    headers: &HeaderMap,
+    body: &Value,
+    model: &str,
+) -> (Option<String>, Option<String>) {
+    if let Some(s) = header_non_empty(headers, "x-cage-session") {
+        return (Some(format!("hdr:{s}")), Some(s));
+    }
+    for hdr_name in ["session_id", "x-session-id", "conversation_id", "x-conversation-id"] {
+        if let Some(s) = header_non_empty(headers, hdr_name) {
+            return (Some(format!("hdr:{s}")), Some(s));
+        }
+    }
+    if let Some(pck) = body
+        .get("prompt_cache_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (Some(format!("pck:{pck}")), Some(pck.to_string()));
+    }
+    if let Some(prev) = body
+        .get("previous_response_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (Some(format!("resp:{prev}")), Some(prev.to_string()));
+    }
+    if let Some(conv) = body
+        .get("conversation")
+        .and_then(|v| v.as_str())
+        .or_else(|| body.pointer("/metadata/session_id").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (Some(format!("conv:{conv}")), Some(conv.to_string()));
+    }
+    if let Some(uuid) = derive_conversation_uuid(body, model) {
+        return (Some(format!("conv:{uuid}")), Some(uuid));
+    }
+    (None, None)
+}
+
+fn append_text_value(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) => {
+            if !out.is_empty() && !s.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(s);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                append_text_value(item, out);
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(t) = obj.get("text").or_else(|| obj.get("content")) {
+                append_text_value(t, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn stable_system_prompt_prefix(system_prompt: &str) -> String {
+    let filtered = system_prompt
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("Today's date")
+                && !trimmed.starts_with("Current time")
+                && !trimmed.starts_with("Current date")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    filtered
+        .trim_end()
+        .chars()
+        .take(1024)
+        .collect()
+}
+
+pub fn derive_conversation_uuid(body: &Value, model: &str) -> Option<String> {
+    let mut sys_parts = Vec::new();
+    if let Some(inst) = body.get("instructions").and_then(|v| v.as_str()) {
+        if !inst.trim().is_empty() {
+            sys_parts.push(inst.trim().to_string());
+        }
+    }
+
+    let mut first_user = String::new();
+    if let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) {
+        for msg in msgs {
+            let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            if role == "system" || role == "developer" {
+                let mut s = String::new();
+                if let Some(c) = msg.get("content") {
+                    append_text_value(c, &mut s);
+                }
+                if !s.trim().is_empty() {
+                    sys_parts.push(s.trim().to_string());
+                }
+            } else if first_user.is_empty() {
+                first_user.push_str(role);
+                first_user.push(':');
+                if let Some(c) = msg.get("content") {
+                    append_text_value(c, &mut first_user);
+                }
+            }
+        }
+    } else if let Some(input_str) = body.get("input").and_then(|v| v.as_str()) {
+        first_user.push_str("user:");
+        first_user.push_str(input_str);
+    } else if let Some(items) = body.get("input").and_then(|v| v.as_array()) {
+        for item in items {
+            let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if role == "system" || role == "developer" {
+                let mut s = String::new();
+                append_text_value(item, &mut s);
+                if !s.trim().is_empty() {
+                    sys_parts.push(s.trim().to_string());
+                }
+            } else if first_user.is_empty() && !role.is_empty() {
+                first_user.push_str(role);
+                first_user.push(':');
+                append_text_value(item, &mut first_user);
+            }
+        }
+        if first_user.is_empty() {
+            if let Some(first) = items.first() {
+                append_text_value(first, &mut first_user);
+            }
+        }
+    }
+
+    if sys_parts.is_empty() && first_user.trim().is_empty() {
+        return None;
+    }
+
+    let first_user = first_user.trim();
+    let system_joined = sys_parts.join("\n\n");
+    let system_for_hash = if first_user.is_empty() {
+        system_joined
+    } else {
+        stable_system_prompt_prefix(&system_joined)
+    };
+
+    let mut h = Sha256::new();
+    h.update(model.trim().as_bytes());
+    h.update(b"\x00sys\x00");
+    h.update(system_for_hash.as_bytes());
+    h.update(b"\x00u0\x00");
+    h.update(first_user.as_bytes());
+    let d = h.finalize();
+
+    // Format deterministic UUID-v4-shaped cache/session identifier from SHA-256 prefix.
+    let b6 = (d[6] & 0x0f) | 0x40;
+    let b8 = (d[8] & 0x3f) | 0x80;
+    Some(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        d[0], d[1], d[2], d[3],
+        d[4], d[5],
+        b6, d[7],
+        b8, d[9],
+        d[10], d[11], d[12], d[13], d[14], d[15]
+    ))
+}
+
+fn append_codex_sticky_headers(
+    incoming: &HeaderMap,
+    fallback_session_id: Option<&str>,
+    cached_turn_state: Option<&str>,
+    extra_headers: &mut Vec<(String, String)>,
+) {
+    let mut has_session_id = false;
+    let mut has_turn_state = false;
+    for name in [
+        "session_id",
+        "x-session-id",
+        "conversation_id",
+        "x-conversation-id",
+        "x-cage-session",
+        "x-codex-turn-state",
+        "x-codex-beta-features",
+        "x-codex-turn-metadata",
+        "x-client-request-id",
+        "openai-beta",
+        "originator",
+    ] {
+        if let Some(v) = header_non_empty(incoming, name) {
+            if name == "session_id" {
+                has_session_id = true;
+            } else if name == "x-codex-turn-state" {
+                has_turn_state = true;
+            }
+            extra_headers.push((name.to_string(), v));
+        }
+    }
+    if !has_session_id {
+        if let Some(sid) = fallback_session_id {
+            extra_headers.push(("session_id".to_string(), sid.to_string()));
+        }
+    }
+    if !has_turn_state {
+        if let Some(ts) = cached_turn_state {
+            extra_headers.push(("x-codex-turn-state".to_string(), ts.to_string()));
+        }
+    }
+}
+
+fn attach_turn_state_header(resp: &mut Response, turn_state: Option<&str>) {
+    if let Some(ts) = turn_state {
+        if let Ok(hv) = HeaderValue::from_str(ts) {
+            resp.headers_mut().insert("x-codex-turn-state", hv);
+        }
     }
 }

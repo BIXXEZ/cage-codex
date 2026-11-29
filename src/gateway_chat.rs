@@ -1,10 +1,11 @@
-use super::{EndpointKind, Utc, Value, json};
+use super::{EndpointKind, Utc, Value, bound_prompt_cache_key, json};
 use std::collections::BTreeMap;
 
 pub(super) fn chat_completions_to_codex_responses(body: &Value) -> Value {
     let mut instructions = Vec::new();
     let mut input = Vec::new();
     let mut generated_call_seq = 0usize;
+    let mut generated_output_seq = 0usize;
     let mut legacy_calls: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for message in body["messages"].as_array().into_iter().flatten() {
@@ -16,11 +17,17 @@ pub(super) fn chat_completions_to_codex_responses(body: &Value) -> Value {
                     instructions.push(text);
                 }
             }
-            "tool" => input.push(json!({
-                "type": "function_call_output",
-                "call_id": message["tool_call_id"],
-                "output": text
-            })),
+            "tool" => {
+                let call_id = message["tool_call_id"].as_str().map(ToString::to_string).unwrap_or_else(|| {
+                    generated_output_seq += 1;
+                    format!("call_out_{generated_output_seq}")
+                });
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": text
+                }));
+            }
             "function" => {
                 let name = message["name"].as_str().unwrap_or("");
                 let call_id = message["tool_call_id"].as_str().map(ToString::to_string).or_else(|| {
@@ -124,6 +131,15 @@ pub(super) fn chat_completions_to_codex_responses(body: &Value) -> Value {
     }
     if let Some(parallel) = body["parallel_tool_calls"].as_bool() {
         out["parallel_tool_calls"] = json!(parallel);
+    }
+    if let Some(raw_key) = body.get("prompt_cache_key").and_then(|v| v.as_str()) {
+        let bounded = bound_prompt_cache_key(raw_key);
+        if !bounded.is_empty() {
+            out["prompt_cache_key"] = json!(bounded);
+        }
+    }
+    if let Some(v) = body.get("prompt_cache_retention").filter(|x| !x.is_null()) {
+        out["prompt_cache_retention"] = v.clone();
     }
     out
 }
@@ -257,6 +273,16 @@ fn chat_usage(resp: &Value) -> Value {
         if let Some(details) = resp["usage"].get(source) {
             usage[dest] = details.clone();
         }
+    }
+    if let Some(cached) = resp["usage"]["input_tokens_details"]["cached_tokens"]
+        .as_i64()
+        .or_else(|| resp["usage"]["prompt_tokens_details"]["cached_tokens"].as_i64())
+        .or_else(|| resp["usage"]["cached_tokens"].as_i64())
+    {
+        if !usage["prompt_tokens_details"].is_object() {
+            usage["prompt_tokens_details"] = json!({});
+        }
+        usage["prompt_tokens_details"]["cached_tokens"] = json!(cached);
     }
     usage
 }
@@ -484,7 +510,7 @@ impl<'a> ChatStream<'a> {
                     }
                 }
             }
-            "response.completed" | "response.incomplete" => {
+            "response.completed" | "response.done" | "response.incomplete" => {
                 let response = &event["response"];
                 for (idx, item) in outputs(response).enumerate() {
                     let idx = idx as u64;
@@ -595,7 +621,7 @@ pub(super) fn assemble_sse_into_json(raw: &str, kind: EndpointKind, model: &str,
                     }
                 }
             }
-            "response.completed" | "response.incomplete" if event["response"].is_object() => {
+            "response.completed" | "response.done" | "response.incomplete" if event["response"].is_object() => {
                 terminal = Some(event["response"].clone());
                 break;
             }

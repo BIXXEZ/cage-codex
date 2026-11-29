@@ -297,25 +297,29 @@ impl ResourceScheduler {
         // Check if sticky binding is eligible right now or temporarily cooling down.
         if let Some(ref sid) = sticky_id {
             if let Some(sb) = candidates.iter().find(|b| &b.id == sid) {
-                let sticky_over_thresh =
-                    !is_explicit_pin && is_below_auto_switch_threshold(sb, &quotas, &conn_cfg);
-                if !sticky_over_thresh && is_slot_available(sb, &profiles, &nodes) {
+                let sticky_hard_exhausted = !is_explicit_pin && is_hard_exhausted(sb, &quotas);
+                if !sticky_hard_exhausted && is_slot_available(sb, &profiles, &nodes) {
                     return Ok(PickOutcome::Acquired(self.reserve_binding(
                         sb,
                         req.session_key.as_deref(),
                         &conn_cfg,
                     )?));
                 }
-                if !sticky_over_thresh
-                    && matches!(
-                        sb.scheduler_state,
-                        SchedulerState::Active
-                            | SchedulerState::RateLimited
-                            | SchedulerState::Cooldown
-                    )
-                {
-                    // Hold conversation affinity briefly instead of breaking server-side state.
-                    return Ok(PickOutcome::WaitRetry);
+                if !sticky_hard_exhausted {
+                    let should_wait = match sb.scheduler_state {
+                        SchedulerState::Active => true,
+                        SchedulerState::RateLimited | SchedulerState::Cooldown => sb
+                            .cooldown_until
+                            .as_deref()
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| (dt.with_timezone(&Utc) - Utc::now()).num_seconds() <= 5)
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                    if should_wait {
+                        // Hold conversation affinity briefly instead of breaking server-side state.
+                        return Ok(PickOutcome::WaitRetry);
+                    }
                 }
             }
         }
@@ -324,6 +328,7 @@ impl ResourceScheduler {
             .iter()
             .filter(|b| is_slot_available(b, &profiles, &nodes))
             .filter(|b| is_explicit_pin || !is_below_auto_switch_threshold(b, &quotas, &conn_cfg))
+            .filter(|b| is_explicit_pin || !is_hard_exhausted(b, &quotas))
             .collect();
 
         if ready_list.is_empty() {
@@ -331,6 +336,7 @@ impl ResourceScheduler {
             ready_list = candidates
                 .iter()
                 .filter(|b| is_slot_available(b, &profiles, &nodes))
+                .filter(|b| is_explicit_pin || !is_hard_exhausted(b, &quotas))
                 .collect();
         }
 
@@ -359,14 +365,28 @@ impl ResourceScheduler {
                 .and_then(|nid| nodes.get(nid))
                 .and_then(|n| n.latency_ms)
                 .unwrap_or(9_999);
-            let used_pct = quotas
+            let now = Utc::now();
+            let (used_5h, used_7d) = quotas
                 .get(&b.id)
-                .and_then(|q| q.window_5h_used_pct)
-                .unwrap_or(0.0) as i64;
+                .map(|q| {
+                    (
+                        pct_sort_key(effective_used_pct(
+                            q.window_5h_used_pct,
+                            q.window_5h_reset_at.as_deref(),
+                            now,
+                        )),
+                        pct_sort_key(effective_used_pct(
+                            q.window_7d_used_pct,
+                            q.window_7d_reset_at.as_deref(),
+                            now,
+                        )),
+                    )
+                })
+                .unwrap_or((0, 0));
             match conn_cfg.routing_strategy.as_str() {
-                "quota_first" => (used_pct, b.active_requests as i64, api_rank, b.fail_streak as i64, latency),
-                "round_robin" => (b.active_requests as i64, b.fail_streak as i64, api_rank, used_pct, latency),
-                _ => (api_rank, b.active_requests as i64, b.fail_streak as i64, used_pct, latency),
+                "quota_first" => (used_5h, b.fail_streak as i64, used_7d, b.active_requests as i64, api_rank, latency),
+                "round_robin" => (b.active_requests as i64, b.fail_streak as i64, used_5h, used_7d, api_rank, latency),
+                _ => (api_rank, b.active_requests as i64, b.fail_streak as i64, used_5h, used_7d, latency),
             }
         });
 
@@ -431,14 +451,27 @@ impl ResourceScheduler {
 
         match outcome {
             DispatchOutcome::Success { headers } => {
-                let next_state = if next_active > 0 {
-                    SchedulerState::Active
+                let quota_exhausted = headers.window_5h_used_pct.is_some_and(|v| v >= 100.0)
+                    || headers.window_7d_used_pct.is_some_and(|v| v >= 100.0);
+                if next_active == 0 && quota_exhausted {
+                    let until = quota_cooldown_until(&headers, 60, Utc::now()).to_rfc3339();
+                    let _ = self.db.update_binding_state(
+                        &b.id,
+                        SchedulerState::RateLimited,
+                        Some(&until),
+                        0,
+                        Some("quota window exhausted; parked until reset"),
+                    );
                 } else {
-                    SchedulerState::Ready
-                };
-                let _ = self
-                    .db
-                    .update_binding_state(&b.id, next_state, None, 0, None);
+                    let next_state = if next_active > 0 {
+                        SchedulerState::Active
+                    } else {
+                        SchedulerState::Ready
+                    };
+                    let _ = self
+                        .db
+                        .update_binding_state(&b.id, next_state, None, 0, None);
+                }
                 self.save_quota_hint(&b.id, &headers);
             }
             DispatchOutcome::RateLimited {
@@ -446,8 +479,7 @@ impl ResourceScheduler {
                 headers,
                 reason,
             } => {
-                let until =
-                    (Utc::now() + ChronoDuration::seconds(retry_after_secs.max(5) as i64)).to_rfc3339();
+                let until = quota_cooldown_until(&headers, retry_after_secs, Utc::now()).to_rfc3339();
                 let _ = self.db.update_binding_state(
                     &b.id,
                     SchedulerState::RateLimited,
@@ -640,6 +672,62 @@ fn is_slot_available(
     true
 }
 
+pub fn effective_used_pct(
+    used: Option<f64>,
+    reset_at: Option<&str>,
+    now: chrono::DateTime<Utc>,
+) -> Option<f64> {
+    if let Some(reset) = reset_at.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) {
+        if reset.with_timezone(&Utc) <= now {
+            return Some(0.0);
+        }
+    }
+    used
+}
+
+fn pct_sort_key(used: Option<f64>) -> i64 {
+    (used.unwrap_or(0.0).max(0.0) * 100.0).round() as i64
+}
+
+fn is_hard_exhausted(b: &CodexBinding, quotas: &HashMap<String, QuotaSnapshot>) -> bool {
+    let Some(q) = quotas.get(&b.id) else {
+        return false;
+    };
+    let now = Utc::now();
+    effective_used_pct(q.window_5h_used_pct, q.window_5h_reset_at.as_deref(), now)
+        .is_some_and(|v| v >= 99.5)
+        || effective_used_pct(q.window_7d_used_pct, q.window_7d_reset_at.as_deref(), now)
+            .is_some_and(|v| v >= 99.5)
+}
+
+fn future_reset(reset_at: Option<&str>, now: chrono::DateTime<Utc>) -> Option<chrono::DateTime<Utc>> {
+    reset_at
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .filter(|dt| *dt > now)
+}
+
+fn quota_cooldown_until(
+    headers: &HeaderQuotaHint,
+    base_secs: u64,
+    now: chrono::DateTime<Utc>,
+) -> chrono::DateTime<Utc> {
+    let mut until = now + ChronoDuration::seconds(base_secs.max(5) as i64);
+    if headers.window_5h_used_pct.is_some_and(|v| v >= 99.5) {
+        if let Some(reset) = future_reset(headers.window_5h_reset_at.as_deref(), now) {
+            let target = reset.min(now + ChronoDuration::hours(6));
+            until = until.max(target);
+        }
+    }
+    if headers.window_7d_used_pct.is_some_and(|v| v >= 99.5) {
+        if let Some(reset) = future_reset(headers.window_7d_reset_at.as_deref(), now) {
+            let target = reset.min(now + ChronoDuration::seconds(3600));
+            until = until.max(target);
+        }
+    }
+    until
+}
+
 fn is_below_auto_switch_threshold(
     b: &CodexBinding,
     quotas: &HashMap<String, QuotaSnapshot>,
@@ -651,12 +739,21 @@ fn is_below_auto_switch_threshold(
     let Some(q) = quotas.get(&b.id) else {
         return false;
     };
-    if let Some(u5) = q.window_5h_used_pct {
+    let now = Utc::now();
+    if let Some(u5) = effective_used_pct(
+        q.window_5h_used_pct,
+        q.window_5h_reset_at.as_deref(),
+        now,
+    ) {
         if (100.0 - u5) <= cfg.auto_switch_5h_threshold_pct {
             return true;
         }
     }
-    if let Some(u7) = q.window_7d_used_pct {
+    if let Some(u7) = effective_used_pct(
+        q.window_7d_used_pct,
+        q.window_7d_reset_at.as_deref(),
+        now,
+    ) {
         if (100.0 - u7) <= cfg.auto_switch_weekly_threshold_pct {
             return true;
         }
