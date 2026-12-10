@@ -1,5 +1,5 @@
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -152,10 +152,12 @@ pub fn build_router(engine: CageEngine) -> Router {
         .allow_methods(Any)
         .allow_headers(Any);
 
+    // Allow large multimodal vision payloads (base64 screenshots, multi-image reviews) on /v1/*.
     let gw_router = Router::new()
         .route("/v1/models", get(handle_v1_models))
         .route("/v1/responses", post(handle_v1_responses))
         .route("/v1/chat/completions", post(handle_v1_chat_completions))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(engine.gateway.clone());
 
     Router::new()

@@ -731,6 +731,11 @@ async fn dispatch_unified(
                         reason: msg.clone(),
                     })
                     .await;
+                excluded.push(binding_id.clone());
+                if attempt + 1 < max_attempts {
+                    continue;
+                }
+                record_req(&gw, &trace_id, &client.id, Some(&binding_id), Some(&cage_id), node_id.as_deref(), &model, kind, wants_stream, 502, UsageSummary::default(), None, None, None, t0.elapsed().as_millis() as i64, Some("upstream_read_error"));
                 return json_error(StatusCode::BAD_GATEWAY, &msg);
             }
         };
@@ -748,6 +753,10 @@ async fn dispatch_unified(
             let Some(assembled) = chat::assemble_sse_into_json(&raw_str, kind, &model, &trace_id) else {
                 let reason = "upstream Responses stream failed or ended without a terminal event";
                 lease.finish(DispatchOutcome::TransientError { reason: reason.into() }).await;
+                excluded.push(binding_id.clone());
+                if attempt + 1 < max_attempts {
+                    continue;
+                }
                 record_req(&gw, &trace_id, &client.id, Some(&binding_id), Some(&cage_id), node_id.as_deref(), &model, kind, wants_stream, 502, usage, None, None, None, t0.elapsed().as_millis() as i64, Some("upstream_stream_error"));
                 return json_error(StatusCode::BAD_GATEWAY, reason);
             };

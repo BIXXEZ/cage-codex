@@ -38,9 +38,11 @@ pub(super) fn chat_completions_to_codex_responses(body: &Value) -> Value {
                 }
             }
             _ => {
-                if role != "assistant" || !text.is_empty() {
-                    let kind = if role == "assistant" { "output_text" } else { "input_text" };
-                    input.push(json!({"type":"message", "role":role, "content":[{"type":kind,"text":text}]}));
+                let parts = chat_content_to_responses_parts(&message["content"], role);
+                if !parts.is_empty() {
+                    input.push(json!({"type":"message", "role":role, "content":parts}));
+                } else if role != "assistant" {
+                    input.push(json!({"type":"message", "role":role, "content":[{"type":"input_text","text":""}]}));
                 }
                 if role == "assistant" {
                     for call in message["tool_calls"].as_array().into_iter().flatten() {
@@ -153,6 +155,84 @@ fn chat_content_text(content: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
+    }
+}
+
+fn chat_content_to_responses_parts(content: &Value, role: &str) -> Vec<Value> {
+    let text_kind = if role == "assistant" {
+        "output_text"
+    } else {
+        "input_text"
+    };
+    match content {
+        Value::String(text) => {
+            if role == "assistant" && text.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({"type": text_kind, "text": text})]
+            }
+        }
+        Value::Array(parts) => {
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                let ptype = part["type"].as_str().unwrap_or("");
+                match ptype {
+                    "image_url" => {
+                        let url = part["image_url"]["url"]
+                            .as_str()
+                            .or_else(|| part["image_url"].as_str());
+                        if let Some(url) = url.filter(|u| !u.is_empty()) {
+                            let mut img = json!({
+                                "type": "input_image",
+                                "image_url": url
+                            });
+                            if let Some(detail) = part["image_url"]["detail"]
+                                .as_str()
+                                .or_else(|| part["detail"].as_str())
+                                .filter(|d| !d.is_empty())
+                            {
+                                img["detail"] = json!(detail);
+                            }
+                            out.push(img);
+                        }
+                    }
+                    "input_image" => {
+                        let mut img = json!({"type": "input_image"});
+                        if let Some(url) = part["image_url"]
+                            .as_str()
+                            .or_else(|| part["image_url"]["url"].as_str())
+                            .filter(|u| !u.is_empty())
+                        {
+                            img["image_url"] = json!(url);
+                        }
+                        if let Some(fid) = part["file_id"].as_str().filter(|f| !f.is_empty()) {
+                            img["file_id"] = json!(fid);
+                        }
+                        if let Some(detail) = part["detail"].as_str().filter(|d| !d.is_empty()) {
+                            img["detail"] = json!(detail);
+                        }
+                        if img.get("image_url").is_some() || img.get("file_id").is_some() {
+                            out.push(img);
+                        }
+                    }
+                    "input_file" => {
+                        out.push(part.clone());
+                    }
+                    _ => {
+                        if let Some(txt) = part["text"]
+                            .as_str()
+                            .or_else(|| part["content"].as_str())
+                        {
+                            if role != "assistant" || !txt.is_empty() {
+                                out.push(json!({"type": text_kind, "text": txt}));
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
     }
 }
 

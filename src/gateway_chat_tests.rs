@@ -506,3 +506,50 @@ fn response_done_is_terminal_and_preserves_cached_token_details() {
     let usage_chunk = parsed.last().expect("usage chunk");
     assert_eq!(usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 9);
 }
+
+#[test]
+fn chat_to_responses_preserves_multimodal_image_url_and_input_image() {
+    let req = json!({
+        "model": "gpt-6.2-sol",
+        "messages": [
+            { "role": "system", "content": "Inspect screenshots." },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Compare these two:" },
+                    {
+                        "type": "image_url",
+                        "image_url": { "url": "data:image/png;base64,AAAA", "detail": "high" }
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": "data:image/jpeg;base64,BBBB"
+                    },
+                    {
+                        "type": "input_image",
+                        "image_url": "data:image/webp;base64,CCCC",
+                        "detail": "low"
+                    }
+                ]
+            }
+        ]
+    });
+
+    let out = chat_completions_to_codex_responses(&req);
+    assert_eq!(out["instructions"], "Inspect screenshots.");
+    let content = out["input"][0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 4);
+    assert_eq!(content[0], json!({ "type": "input_text", "text": "Compare these two:" }));
+    assert_eq!(
+        content[1],
+        json!({ "type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "high" })
+    );
+    assert_eq!(
+        content[2],
+        json!({ "type": "input_image", "image_url": "data:image/jpeg;base64,BBBB" })
+    );
+    assert_eq!(
+        content[3],
+        json!({ "type": "input_image", "image_url": "data:image/webp;base64,CCCC", "detail": "low" })
+    );
+}
